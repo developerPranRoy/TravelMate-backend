@@ -1,9 +1,9 @@
 import { config } from '../../config';
 import prisma from '../../utils/prisma';
 import { AppError } from '../../middleware/errorHandler';
+import type { PlaceImportInput } from './place.schema';
 
-const REQUEST_TIMEOUT_MS = 60_000;
-/**
+const REQUEST_TIMEOUT_MS = 60_000;/**
  * Start tight around the town centre, then widen only when a destination is
  * sparse. Large cities have hundreds of hotels within 12 km; rural areas like
  * the Sundarbans need a much bigger circle to reach anything at all.
@@ -386,6 +386,70 @@ export async function syncAllDestinations(force = false): Promise<SyncResult[]> 
   }
 
   return results;
+}
+
+/**
+ * Upserts a snapshot of places pushed from another machine. Needed where the
+ * host cannot reach Overpass directly (some cloud egress ranges are blocked).
+ */
+export async function importPlaces(input: PlaceImportInput): Promise<SyncResult> {
+  const destination = await prisma.destination.findUnique({ where: { id: input.destinationId } });
+  if (!destination) throw new AppError('Destination not found', 404);
+
+  const keep: string[] = [];
+  const rows = input.places.map((place) => {
+    const externalId =
+      place.externalId ??
+      `import:${place.latitude.toFixed(5)},${place.longitude.toFixed(5)}:${place.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .slice(0, 80)}`;
+
+    keep.push(externalId);
+
+    return {
+      destinationId: destination.id,
+      source: 'osm',
+      externalId,
+      name: place.name,
+      type: place.type,
+      address: place.address ?? null,
+      latitude: place.latitude,
+      longitude: place.longitude,
+      phone: place.phone ?? null,
+      website: place.website ?? null,
+      stars: place.stars ?? null,
+      lastSyncedAt: new Date(),
+    };
+  });
+
+  for (const row of rows) {
+    await prisma.place.upsert({
+      where: { source_externalId: { source: row.source, externalId: row.externalId } },
+      create: row,
+      update: row,
+    });
+  }
+
+  let removed = 0;
+  if (input.replace) {
+    const result = await prisma.place.deleteMany({
+      where: {
+        destinationId: destination.id,
+        source: 'osm',
+        externalId: { notIn: keep },
+      },
+    });
+    removed = result.count;
+  }
+
+  return {
+    destinationId: destination.id,
+    destinationName: destination.name,
+    fetched: input.places.length,
+    saved: rows.length,
+    removed,
+  };
 }
 
 export async function listPlaces(destinationId: string, type?: string) {

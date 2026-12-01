@@ -2,7 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { config } from '../../config';
 import { authenticate } from '../../middleware/auth';
 import { requireRole } from '../../middleware/roleGuard';
-import { list, sync } from './place.controller';
+import { list, sync, importFromSnapshot } from './place.controller';
 
 const router = Router();
 
@@ -24,5 +24,7 @@ function syncGuard(req: Request, res: Response, next: NextFunction) {
 
 router.get('/', list);
 router.post('/sync', syncGuard, sync);
+// Admin-only: import a snapshot produced on a machine that can reach Overpass.
+router.post('/import', authenticate, requireRole('ADMIN'), importFromSnapshot);
 
 export default router;

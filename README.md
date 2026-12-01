@@ -56,7 +56,24 @@ Docker Compose, update the project-root `.env` and recreate the backend containe
 | `npm run prisma:deploy` | Apply migrations in production |
 | `npm run prisma:studio` | Open Prisma Studio |
 | `npm run seed` | Seed demo data |
+| `npm run places:export -- <file>` | Dump the OSM places in the local DB as JSON |
 | `npm test` | Run unit tests |
+
+## Places data
+
+Hotels and attractions come from OpenStreetMap (Overpass + Nominatim), stored as
+plain facts with ODbL attribution in the UI. `POST /api/places/sync` refreshes
+them, authenticated by an admin token or an `x-sync-token` header.
+
+Some hosts block outbound requests to Overpass. For those, run
+`npm run places:export -- places.json` on a machine that can reach it, then push
+the snapshot per destination:
+
+```
+curl -X POST "$API/api/places/import" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"destinationId":"…","replace":true,"places":[…]}'
+```
 
 ## Demo accounts (after seeding)
 
