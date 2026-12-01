@@ -19,4 +19,5 @@ RUN npm run build
 ENV NODE_ENV=production
 EXPOSE 5000
 # Apply migrations and seed demo data (idempotent upserts) before serving traffic.
-CMD ["sh", "-c", "npx prisma migrate deploy && npx tsx prisma/seed.ts && node dist/index.js"]
+# migrations run over the direct database host; see scripts/migrate.js.
+CMD ["sh", "-c", "node scripts/migrate.js && npx tsx prisma/seed.ts && node dist/index.js"]
