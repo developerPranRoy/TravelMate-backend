@@ -78,9 +78,26 @@ const MAX_ATTEMPTS = 4;
 /** Heavy `around:` queries can take ~30-45s, so the pause between tries is generous. */
 const RETRY_DELAYS_MS = [2_000, 5_000, 10_000];
 
-async function requestOnce<T>(url: string, init?: RequestInit): Promise<T> {
+/**
+ * Cloud-hosted runners sometimes cannot reach the main Overpass instance.
+ * These mirrors serve the same data; they are only tried after the configured
+ * endpoint fails.
+ */
+const OVERPASS_FALLBACKS = [
+  'https://overpass.kumi.systems/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+];
+
+function describeFailure(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const cause = (err as Error & { cause?: { code?: string } }).cause;
+  return cause?.code ? `${err.message} (${cause.code})` : err.message;
+}
+
+async function requestOnce<T>(url: string, label: string, init?: RequestInit): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const host = new URL(url).host;
 
   try {
     const response = await fetch(url, {
@@ -95,34 +112,40 @@ async function requestOnce<T>(url: string, init?: RequestInit): Promise<T> {
     });
 
     if (!response.ok) {
-      throw new AppError(
-        `OpenStreetMap request failed (${response.status})`,
-        response.status
-      );
+      throw new AppError(`${label} responded with HTTP ${response.status}`, response.status);
     }
 
-    return (await response.json()) as T;
+    try {
+      return (await response.json()) as T;
+    } catch {
+      throw new AppError(`${label} returned a response we could not read`, 502);
+    }
   } catch (err) {
     if (err instanceof AppError) throw err;
     if (err instanceof Error && err.name === 'AbortError') {
-      throw new AppError('OpenStreetMap request timed out', 504);
+      throw new AppError(`${label} (${host}) timed out`, 504);
     }
-    throw new AppError('Could not reach OpenStreetMap', 502);
+    throw new AppError(`${label} (${host}) is unreachable: ${describeFailure(err)}`, 502);
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  let lastError = new AppError('Could not reach OpenStreetMap', 502);
+async function requestJson<T>(
+  url: string,
+  label: string,
+  init?: RequestInit,
+  attempts = MAX_ATTEMPTS
+): Promise<T> {
+  let lastError = new AppError(`${label} is unreachable`, 502);
 
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      return await requestOnce<T>(url, init);
+      return await requestOnce<T>(url, label, init);
     } catch (err) {
       lastError =
-        err instanceof AppError ? err : new AppError('Could not reach OpenStreetMap', 502);
-      if (!RETRYABLE_STATUS.has(lastError.statusCode) || attempt === MAX_ATTEMPTS) break;
+        err instanceof AppError ? err : new AppError(`${label} is unreachable`, 502);
+      if (!RETRYABLE_STATUS.has(lastError.statusCode) || attempt === attempts) break;
       await sleep(RETRY_DELAYS_MS[attempt - 1] ?? 10_000);
     }
   }
@@ -154,11 +177,11 @@ async function resolveCoordinates(
   // Plain search often returns the administrative district centroid, which can
   // be tens of kilometres from the town. Prefer a settlement, then fall back for
   // things that genuinely aren't cities (e.g. the Sundarbans).
-  let results = await requestJson<NominatimResult[]>(`${base}&featureType=city`);
+  let results = await requestJson<NominatimResult[]>(`${base}&featureType=city`, 'Nominatim');
   if (!results[0]) {
     // Nominatim asks for at most one request per second.
     await sleep(1100);
-    results = await requestJson<NominatimResult[]>(base);
+    results = await requestJson<NominatimResult[]>(base, 'Nominatim');
   }
 
   const first = results[0];
@@ -182,9 +205,11 @@ async function resolveCoordinates(
 
 /** Fetches hotels and attractions around the destination centre. */
 async function requestOsmPlaces(
+  endpoint: string,
   latitude: number,
   longitude: number,
-  radius: number
+  radius: number,
+  attempts: number
 ): Promise<OsmElement[]> {
   const filter = `["tourism"~"^(${TOURISM_TYPES.join('|')})$"]`;
   const query = `[out:json][timeout:90];
@@ -195,13 +220,45 @@ async function requestOsmPlaces(
 out center ${MAX_PLACES};`;
 
   const body = new URLSearchParams({ data: query });
-  const result = await requestJson<{ elements?: OsmElement[] }>(config.places.overpassUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: body.toString(),
-  });
+  const result = await requestJson<{ elements?: OsmElement[] }>(
+    endpoint,
+    `Overpass ${new URL(endpoint).host}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    },
+    attempts
+  );
 
   return result.elements ?? [];
+}
+
+/** Tries the configured Overpass endpoint first, then the mirrors. */
+async function fetchFromOverpass(
+  latitude: number,
+  longitude: number,
+  radius: number
+): Promise<OsmElement[]> {
+  const endpoints = [...new Set([config.places.overpassUrl, ...OVERPASS_FALLBACKS])];
+  const failures: string[] = [];
+
+  for (const [index, endpoint] of endpoints.entries()) {
+    try {
+      // Mirrors get fewer tries so a dead host cannot stall the whole sync.
+      return await requestOsmPlaces(
+        endpoint,
+        latitude,
+        longitude,
+        radius,
+        index === 0 ? MAX_ATTEMPTS : 2
+      );
+    } catch (err) {
+      failures.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  throw new AppError(`No Overpass endpoint responded: ${failures.join(' | ')}`, 502);
 }
 
 /**
@@ -213,7 +270,7 @@ async function fetchOsmPlaces(latitude: number, longitude: number): Promise<OsmE
   let elements: OsmElement[] = [];
 
   for (const radius of SEARCH_RADII_M) {
-    elements = await requestOsmPlaces(latitude, longitude, radius);
+    elements = await fetchFromOverpass(latitude, longitude, radius);
     if (elements.length >= MIN_PLACES_BEFORE_WIDENING) break;
   }
 

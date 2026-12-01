@@ -19,6 +19,9 @@ export const createDestinationSchema = z.object({
     .max(2000, 'Description must be at most 2000 characters'),
   imageUrl: z.string().url('Invalid image URL').optional(),
   isActive: z.boolean().default(true),
+  /** Optional pin so a destination can skip the geocoder entirely. */
+  latitude: z.number().min(-90).max(90).nullable().optional(),
+  longitude: z.number().min(-180).max(180).nullable().optional(),
 });
 
 export const updateDestinationSchema = createDestinationSchema.partial();
