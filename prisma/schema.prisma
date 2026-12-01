@@ -82,10 +82,14 @@ model Destination {
   description String
   imageUrl    String?
   isActive    Boolean  @default(true)
+  /** Cached geocode, filled on first places sync so we don't re-geocode every run. */
+  latitude    Float?
+  longitude   Float?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
   packages TourPackage[]
+  places   Place[]
 
   @@map("destinations")
 }
@@ -179,4 +183,32 @@ model FlightBooking {
   @@index([userId])
   @@index([createdAt])
   @@map("flight_bookings")
+}
+
+/// Hotels and attractions imported from OpenStreetMap for a destination.
+/// Only public facts are stored (name, address, coordinates, contact) — never
+/// scraped descriptions or photos, and always shown with ODbL attribution.
+model Place {
+  id           String   @id @default(uuid())
+  destinationId String
+  source       String   @default("osm")
+  externalId   String
+  name         String
+  type         String
+  address      String?
+  latitude     Float
+  longitude    Float
+  phone        String?
+  website      String?
+  stars        Int?
+  lastSyncedAt DateTime @default(now())
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  destination Destination @relation(fields: [destinationId], references: [id], onDelete: Cascade)
+
+  @@unique([source, externalId])
+  @@index([destinationId])
+  @@index([destinationId, type])
+  @@map("places")
 }

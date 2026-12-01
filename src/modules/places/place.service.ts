@@ -1,0 +1,354 @@
+import { config } from '../../config';
+import prisma from '../../utils/prisma';
+import { AppError } from '../../middleware/errorHandler';
+
+const REQUEST_TIMEOUT_MS = 60_000;
+/**
+ * Start tight around the town centre, then widen only when a destination is
+ * sparse. Large cities have hundreds of hotels within 12 km; rural areas like
+ * the Sundarbans need a much bigger circle to reach anything at all.
+ */
+const SEARCH_RADII_M = [12_000, 25_000, 50_000];
+const MIN_PLACES_BEFORE_WIDENING = 15;
+const MAX_PLACES = 400;
+
+/** OpenStreetMap tourism values we import, mapped to our own labels. */
+const TOURISM_TYPES = [
+  'hotel',
+  'motel',
+  'resort',
+  'guest_house',
+  'hostel',
+  'apartment',
+  'chalet',
+  'camp_site',
+  'caravan_site',
+  'attraction',
+  'museum',
+  'gallery',
+  'viewpoint',
+  'zoo',
+  'theme_park',
+] as const;
+
+interface OsmElement {
+  type: 'node' | 'way' | 'relation';
+  id: number;
+  lat?: number;
+  lon?: number;
+  center?: { lat: number; lon: number };
+  tags?: Record<string, string>;
+}
+
+interface NominatimResult {
+  lat: string;
+  lon: string;
+  display_name: string;
+}
+
+export interface PlaceRow {
+  id: string;
+  destinationId: string;
+  name: string;
+  type: string;
+  address: string | null;
+  latitude: number;
+  longitude: number;
+  phone: string | null;
+  website: string | null;
+  stars: number | null;
+  lastSyncedAt: Date;
+}
+
+export interface SyncResult {
+  destinationId: string;
+  destinationName: string;
+  fetched: number;
+  saved: number;
+  removed: number;
+}
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Overpass is public infrastructure and returns 502/429 under load. */
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+const MAX_ATTEMPTS = 4;
+/** Heavy `around:` queries can take ~30-45s, so the pause between tries is generous. */
+const RETRY_DELAYS_MS = [2_000, 5_000, 10_000];
+
+async function requestOnce<T>(url: string, init?: RequestInit): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(url, {
+      ...init,
+      headers: {
+        // Both OSM services reject requests without a descriptive User-Agent.
+        'User-Agent': config.places.userAgent,
+        Accept: 'application/json',
+        ...(init?.headers ?? {}),
+      },
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      throw new AppError(
+        `OpenStreetMap request failed (${response.status})`,
+        response.status
+      );
+    }
+
+    return (await response.json()) as T;
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new AppError('OpenStreetMap request timed out', 504);
+    }
+    throw new AppError('Could not reach OpenStreetMap', 502);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  let lastError = new AppError('Could not reach OpenStreetMap', 502);
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    try {
+      return await requestOnce<T>(url, init);
+    } catch (err) {
+      lastError =
+        err instanceof AppError ? err : new AppError('Could not reach OpenStreetMap', 502);
+      if (!RETRYABLE_STATUS.has(lastError.statusCode) || attempt === MAX_ATTEMPTS) break;
+      await sleep(RETRY_DELAYS_MS[attempt - 1] ?? 10_000);
+    }
+  }
+
+  throw lastError;
+}
+
+/**
+ * Looks up a destination's coordinates. Cached on the destination row so the
+ * geocoder is only hit once — Nominatim asks for at most one request per second.
+ */
+async function resolveCoordinates(
+  destination: {
+    id: string;
+    name: string;
+    country: string;
+    latitude: number | null;
+    longitude: number | null;
+  },
+  force = false
+): Promise<{ latitude: number; longitude: number }> {
+  if (!force && destination.latitude !== null && destination.longitude !== null) {
+    return { latitude: destination.latitude, longitude: destination.longitude };
+  }
+
+  const query = encodeURIComponent(`${destination.name}, ${destination.country}`);
+  const base = `${config.places.nominatimUrl}/search?q=${query}&format=json&limit=1`;
+
+  // Plain search often returns the administrative district centroid, which can
+  // be tens of kilometres from the town. Prefer a settlement, then fall back for
+  // things that genuinely aren't cities (e.g. the Sundarbans).
+  let results = await requestJson<NominatimResult[]>(`${base}&featureType=city`);
+  if (!results[0]) {
+    // Nominatim asks for at most one request per second.
+    await sleep(1100);
+    results = await requestJson<NominatimResult[]>(base);
+  }
+
+  const first = results[0];
+  if (!first) {
+    throw new AppError(
+      `Could not find coordinates for "${destination.name}" — add a more specific country name`,
+      404
+    );
+  }
+
+  const latitude = Number(first.lat);
+  const longitude = Number(first.lon);
+
+  await prisma.destination.update({
+    where: { id: destination.id },
+    data: { latitude, longitude },
+  });
+
+  return { latitude, longitude };
+}
+
+/** Fetches hotels and attractions around the destination centre. */
+async function requestOsmPlaces(
+  latitude: number,
+  longitude: number,
+  radius: number
+): Promise<OsmElement[]> {
+  const filter = `["tourism"~"^(${TOURISM_TYPES.join('|')})$"]`;
+  const query = `[out:json][timeout:90];
+(
+  node${filter}(around:${radius},${latitude},${longitude});
+  way${filter}(around:${radius},${latitude},${longitude});
+);
+out center ${MAX_PLACES};`;
+
+  const body = new URLSearchParams({ data: query });
+  const result = await requestJson<{ elements?: OsmElement[] }>(config.places.overpassUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  });
+
+  return result.elements ?? [];
+}
+
+/**
+ * Widens the search ring until the destination has a usable number of places
+ * or we run out of rings. The last successful query wins, so a sparse town does
+ * not keep its handful of 12 km results.
+ */
+async function fetchOsmPlaces(latitude: number, longitude: number): Promise<OsmElement[]> {
+  let elements: OsmElement[] = [];
+
+  for (const radius of SEARCH_RADII_M) {
+    elements = await requestOsmPlaces(latitude, longitude, radius);
+    if (elements.length >= MIN_PLACES_BEFORE_WIDENING) break;
+  }
+
+  return elements;
+}
+
+function buildAddress(tags: Record<string, string>): string | null {
+  const parts = [
+    [tags['addr:housenumber'], tags['addr:street']].filter(Boolean).join(' '),
+    tags['addr:suburb'],
+    tags['addr:city'],
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(', ') : null;
+}
+
+function parseStars(value?: string): number | null {
+  if (!value) return null;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 5 ? parsed : null;
+}
+
+function toPlaceRow(element: OsmElement, destinationId: string) {
+  const tags = element.tags ?? {};
+  const name = tags.name || tags['name:en'];
+  const type = tags.tourism;
+  const latitude = element.lat ?? element.center?.lat;
+  const longitude = element.lon ?? element.center?.lon;
+
+  // Unnamed entries are noise in a list; skip them rather than show "(unnamed)".
+  if (!name || !type || latitude === undefined || longitude === undefined) return null;
+
+  return {
+    destinationId,
+    source: 'osm',
+    externalId: `osm:${element.type}/${element.id}`,
+    name,
+    type,
+    address: buildAddress(tags),
+    latitude,
+    longitude,
+    phone: tags.phone || tags['contact:phone'] || null,
+    website: tags.website || tags['contact:website'] || null,
+    stars: parseStars(tags.stars),
+    lastSyncedAt: new Date(),
+  };
+}
+
+/**
+ * Re-imports one destination's places, then drops rows that OSM no longer
+ * returns so deleted venues don't linger on the site.
+ */
+export async function syncDestination(destinationId: string, force = false): Promise<SyncResult> {
+  const destination = await prisma.destination.findUnique({ where: { id: destinationId } });
+  if (!destination) throw new AppError('Destination not found', 404);
+
+  const { latitude, longitude } = await resolveCoordinates(destination, force);
+  const elements = await fetchOsmPlaces(latitude, longitude);
+
+  const rows = elements
+    .map((element) => toPlaceRow(element, destination.id))
+    .filter((row): row is NonNullable<typeof row> => row !== null);
+
+  // OSM can return the same venue as both a node and a way.
+  const unique = new Map(rows.map((row) => [row.externalId, row]));
+
+  for (const row of unique.values()) {
+    await prisma.place.upsert({
+      where: { source_externalId: { source: row.source, externalId: row.externalId } },
+      create: row,
+      update: row,
+    });
+  }
+
+  const keep = [...unique.keys()];
+  const removed = await prisma.place.deleteMany({
+    where: {
+      destinationId: destination.id,
+      source: 'osm',
+      externalId: { notIn: keep },
+    },
+  });
+
+  return {
+    destinationId: destination.id,
+    destinationName: destination.name,
+    fetched: elements.length,
+    saved: unique.size,
+    removed: removed.count,
+  };
+}
+
+/** Syncs every active destination, spaced out to respect Nominatim's rate limit. */
+export async function syncAllDestinations(force = false): Promise<SyncResult[]> {
+  const destinations = await prisma.destination.findMany({
+    where: { isActive: true },
+    select: { id: true },
+    orderBy: { name: 'asc' },
+  });
+
+  const results: SyncResult[] = [];
+  for (const destination of destinations) {
+    try {
+      results.push(await syncDestination(destination.id, force));
+    } catch (err) {
+      // One bad destination shouldn't abort the whole batch.
+      console.error(
+        `Places sync failed for ${destination.id}:`,
+        err instanceof Error ? err.message : err
+      );
+    }
+    // Nominatim policy: at most one request per second.
+    await sleep(1100);
+  }
+
+  return results;
+}
+
+export async function listPlaces(destinationId: string, type?: string) {
+  const places = await prisma.place.findMany({
+    where: {
+      destinationId,
+      ...(type ? { type } : {}),
+    },
+    orderBy: [{ stars: 'desc' }, { name: 'asc' }],
+    take: 200,
+  });
+
+  // OSM has no notion of "prominence", so surface the entries that actually
+  // carry contact details or a star rating above the bare name-only ones.
+  const contactScore = (place: (typeof places)[number]) =>
+    (place.website ? 2 : 0) + (place.phone ? 1 : 0) + (place.address ? 1 : 0);
+
+  return places.sort((a, b) => {
+    if ((b.stars ?? 0) !== (a.stars ?? 0)) return (b.stars ?? 0) - (a.stars ?? 0);
+    if (contactScore(b) !== contactScore(a)) return contactScore(b) - contactScore(a);
+    return a.name.localeCompare(b.name);
+  });
+}

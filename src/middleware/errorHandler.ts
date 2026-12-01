@@ -15,6 +15,15 @@ export class AppError extends Error {
 }
 
 export function errorHandler(err: Error, _req: Request, res: Response, _next: NextFunction) {
+  // body-parser rejects bad payloads before any route handler runs.
+  const bodyError = err as Error & { type?: string };
+  if (bodyError.type === 'entity.parse.failed') {
+    return sendError(res, 'Request body is not valid JSON', 400);
+  }
+  if (bodyError.type === 'entity.too.large') {
+    return sendError(res, 'Request body is too large', 413);
+  }
+
   if (err instanceof ZodError) {
     return sendError(
       res,

@@ -33,6 +33,17 @@ The API listens on `http://localhost:5000` and exposes a health check at `GET /a
 | `CLIENT_ORIGIN` | Allowed frontend origin for CORS |
 | `PORT` | Server port (default `5000`) |
 | `NODE_ENV` | `development` / `production` |
+| `DUFFEL_API_KEY` | Server-side Duffel token. `duffel_test_` tokens return simulated fares; use a live token for live availability and pricing. |
+| `DUFFEL_API_URL` | Duffel API URL (default `https://api.duffel.com`) |
+| `DUFFEL_API_VERSION` | Duffel API version (default `v2`) |
+| `PLACES_SYNC_TOKEN` | Shared secret so a scheduled job can call `POST /api/places/sync` with an `x-sync-token` header instead of an admin login |
+| `OVERPASS_URL` | Overpass API endpoint for OpenStreetMap places (default `https://overpass-api.de/api/interpreter`) |
+| `NOMINATIM_URL` | Nominatim endpoint used to geocode destinations (default `https://nominatim.openstreetmap.org`) |
+| `OSM_USER_AGENT` | Descriptive User-Agent both OSM services require; include a contact address |
+
+When running the API directly, restart the backend after changing its environment. With
+Docker Compose, update the project-root `.env` and recreate the backend container:
+`docker compose up -d --force-recreate backend`.
 
 ## Scripts
 

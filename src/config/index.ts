@@ -14,4 +14,11 @@ export const config = {
     baseUrl: process.env.DUFFEL_API_URL || 'https://api.duffel.com',
     version: process.env.DUFFEL_API_VERSION || 'v2',
   },
+  places: {
+    /** Optional shared secret so a Render cron job can trigger a sync without a JWT. */
+    syncToken: process.env.PLACES_SYNC_TOKEN || '',
+    overpassUrl: process.env.OVERPASS_URL || 'https://overpass-api.de/api/interpreter',
+    nominatimUrl: process.env.NOMINATIM_URL || 'https://nominatim.openstreetmap.org',
+    userAgent: process.env.OSM_USER_AGENT || 'TravelMate/1.0 (travelmate demo)',
+  },
 };

@@ -13,6 +13,7 @@ import packageRoutes from './modules/packages/package.routes';
 import bookingRoutes from './modules/bookings/booking.routes';
 import adminRoutes from './modules/admin/admin.routes';
 import flightRoutes from './modules/flights/flight.routes';
+import placeRoutes from './modules/places/place.routes';
 
 const app = express();
 
@@ -58,6 +59,7 @@ app.use('/api/packages', packageRoutes);
 app.use('/api/bookings', bookingRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/flights', flightRoutes);
+app.use('/api/places', placeRoutes);
 
 // Error handler
 app.use(errorHandler);
