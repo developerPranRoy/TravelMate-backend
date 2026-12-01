@@ -17,6 +17,10 @@ CMD ["npm", "run", "dev"]
 FROM base AS production
 RUN npm run build
 ENV NODE_ENV=production
+# Neon's pooled connection (PgBouncer) cannot hold the session-level advisory
+# lock Prisma takes before migrating, which fails deploys with P1002. This flag
+# makes Prisma skip the lock; safe because the service runs a single instance.
+ENV PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK=true
 EXPOSE 5000
 # Apply migrations and seed demo data (idempotent upserts) before serving traffic.
 # migrations run over the direct database host; see scripts/migrate.js.

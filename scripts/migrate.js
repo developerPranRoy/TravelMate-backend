@@ -27,7 +27,12 @@ console.log(
 
 execFileSync('npx', ['prisma', 'migrate', 'deploy'], {
   stdio: 'inherit',
-  env: { ...process.env, DATABASE_URL: direct },
+  env: {
+    ...process.env,
+    DATABASE_URL: direct,
+    // Pooled/transaction-mode connections cannot hold session advisory locks.
+    PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK: 'true',
+  },
   // npx resolves to npx.cmd on Windows, which needs a shell there.
   shell: process.platform === 'win32',
 });
